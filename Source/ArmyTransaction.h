@@ -1,0 +1,36 @@
+{
+ CHECK(userKing.men.size()>2);
+ auto before=snapshot(userKing);
+ army::Editor ed;ed.begin(userKing,52);
+ std::vector<int> recruits;
+ for(auto& m:userKing.men)if(m.idle()&&m.eligible)recruits.push_back(m.id);
+ CHECK(recruits.size()>=2&&ed.free>=2);
+ int n1=recruits[0],n2=recruits[1];
+ int old1=userKing.get(n1)->loyal,old2=userKing.get(n2)->loyal;
+ ed.put(userKing,n1);ed.put(userKing,n2);
+ CHECK(ed.appointed==2);
+ auto ord=ed.plan;
+ CHECK(!shu::send(157,ord));
+ auto token=shu::askEstimate(157,ord);LoyaltyView view;
+ CHECK(token&&shu::tick(157)&&shu::readEstimate(157,token,view)&&view.quote.proof);
+ int future1=view.quote.value(n1,old1),future2=view.quote.value(n2,old2);
+ CHECK(live.people[n1][0xe8]==old1&&live.people[n2][0xe8]==old2);
+ ord.armyProof=view.quote.proof+1;
+ CHECK(shu::send(157,ord)&&shu::tick(157)&&shu::receive(157,userKing));
+ CHECK(snapshot(userKing).checksum==before.checksum&&live.people[n1][0xe8]==old1);
+ ord.armyProof=view.quote.proof;
+ shu::simulateCommitFailure=true;
+ CHECK(shu::send(157,ord)&&shu::tick(157)&&shu::receive(157,userKing));
+ CHECK(snapshot(userKing).checksum==before.checksum&&live.people[n1][0xe8]==old1&&live.people[n2][0xe8]==old2);
+ shu::simulateCommitFailure=false;
+ CHECK(shu::send(157,ord)&&shu::tick(157)&&shu::receive(157,userKing));
+ CHECK(snapshot(userKing).checksum==snapshot(ed.draft).checksum);
+ CHECK(live.people[n1][0xe8]==future1&&live.people[n2][0xe8]==future2);
+ CHECK(userKing.get(n1)->loyal==future1&&userKing.get(n2)->loyal==future2);
+ CHECK(!shu::send(157,ord));
+ Record saved{};CHECK(shu::loadRecord(0,saved,0)&&saved.checksum==snapshot(ed.draft).checksum);
+ CHECK(DeleteFileW(shu::path(0,0).c_str()));
+ live.people[n1][0xe8]=BYTE(old1);live.people[n2][0xe8]=BYTE(old2);
+ shu::resetBoard();shu::start(157);CHECK(shu::receive(157,userKing)&&userKing.canCrown());
+ printf("PASS army transaction: preview %d->%d %d->%d, stale quote rejected, save rollback, final match, duplicate refused\n",old1,future1,old2,future2);
+}
