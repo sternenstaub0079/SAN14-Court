@@ -2,9 +2,22 @@
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 function Get-CourtHash([string]$File){
-    if(![IO.File]::Exists($File)){return '-'}
-    $s=[IO.File]::OpenRead($File)
-    try {return [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($s)).Replace('-','')}finally{$s.Dispose()}
+    try {$s=[IO.File]::OpenRead($File)}
+    catch [IO.FileNotFoundException] {return '-'}
+    catch [IO.DirectoryNotFoundException] {return '-'}
+    catch [UnauthorizedAccessException] {throw "읽기 권한이 없습니다. 경로를 확인하세요. $File"}
+    catch {throw "파일 열기 실패. $File  $($_.Exception.GetBaseException().Message)"}
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try {return [BitConverter]::ToString($sha.ComputeHash($s)).Replace('-','')}finally{$sha.Dispose();$s.Dispose()}
+}
+function Assert-CourtFile([string]$file,[string]$expectedHash,[string]$label){
+    $actual=Get-CourtHash $file
+    if($actual -eq '-'){throw "$label 누락. $file"}
+    if($actual -ne $expectedHash){throw "$label SHA256 불일치. 파일을 보존했습니다. $file  SHA256 $actual"}
+}
+if($Action -eq 'Install' -and !(Test-Path -LiteralPath "$PSScriptRoot/Runtime") -and
+   (Split-Path -Leaf $PSScriptRoot) -eq 'Installer' -and (Test-Path -LiteralPath "$PSScriptRoot/../Source")){
+    throw 'GitHub 소스 폴더입니다. Releases에서 일반판 또는 INI판 ZIP을 받아 모두 풀고 Install.cmd를 실행하세요. https://github.com/sternenstaub0079/SAN14-Court/releases/latest'
 }
 $exe='SAN14CE_KO.exe'
 if(!$GameDir -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot '../SAN14CE_KO.exe'))){$GameDir=Join-Path $PSScriptRoot '..'}
@@ -161,10 +174,61 @@ $supportedLayout=@($lh,$trialLayout,$layout193)
 function Show-TrialLayout {
     Write-Host 'Layout 추가 버전 감지. 기존 파일 유지. 실제 호환 여부는 게임에서 임면 → 관직으로 확인해 주세요.'
 }
-$portable=Test-Path -LiteralPath $standaloneFlag
+$notice='SAN14Mods/Core/SAN14_Notice.dll'
+$noticeR43='D05AC6255663A232C27A59973FBA5337E3208CB5D7D8A3DA03FA864867F6E24D'
+$statePath=Join-Path $root '.san14ce_compat_r3/state.xml'
+$hasState=Test-Path -LiteralPath $statePath -PathType Leaf
+$hasLoader=Test-Path -LiteralPath (Join-Path $root 'SAN14_Loader.dll') -PathType Leaf
+$hasFlag=Test-Path -LiteralPath $standaloneFlag -PathType Leaf
+$ownedFlag=$false
+$flagText=''
+if($hasFlag){
+    $flagText=[IO.File]::ReadAllText($standaloneFlag)
+    $ownedFlag=$flagText -cmatch '\ACourt09(7[4-9]|8[0-8])\z'
+}
+function Test-OtherRegistration {
+    if(!(Test-Path -LiteralPath $mods)){return $false}
+    foreach($entry in (Get-ChildItem -LiteralPath $mods -Force)){
+        if($entry.PSIsContainer -or ($entry.Extension -eq '.ini' -and $entry.Name -ne 'CourtView.ini')){return $true}
+    }
+    return $false
+}
+function Test-R43Record {
+    if(!$hasState){return $false}
+    try{
+        $doc=New-Object System.Xml.XmlDocument
+        $doc.XmlResolver=$null
+        $settings=New-Object System.Xml.XmlReaderSettings
+        $settings.DtdProcessing=[Xml.DtdProcessing]::Prohibit
+        $settings.MaxCharactersInDocument=4194304
+        $reader=[Xml.XmlReader]::Create($statePath,$settings)
+        try{$doc.Load($reader)}finally{$reader.Dispose()}
+        $record=$doc.DocumentElement
+        if($record.Name -ne 'SAN14Compat' -or $record.GetAttribute('installer') -notmatch '^R43([.]|$)'){return $false}
+        foreach($e in $record.SelectNodes('Files/File')){
+            if($e.GetAttribute('path').Replace('\','/') -eq $notice -and $e.GetAttribute('after') -in @($noticeR43,$runtime[$notice])){return $true}
+        }
+    }catch{Write-Warning '통합패치 기록 확인 실패. 기존 공용 파일을 보존합니다.'}
+    return $false
+}
+$migrate=$false
+$noticeHash='-'
+if($hasFlag){
+    $noticeHash=Get-CourtHash (Join-Path $root $notice)
+    $sharedEvidence=$hasLoader -or (Test-OtherRegistration)
+    $migrate=$ownedFlag -and ((Test-R43Record) -or ($noticeHash -eq $noticeR43 -and $sharedEvidence))
+}
+$portable=$hasFlag -and !$migrate
+function Complete-CourtMigration {
+    if(!$migrate){return}
+    if([IO.File]::ReadAllText($standaloneFlag) -cne $flagText){throw '독립 설치 표시가 변경되어 보존했습니다. 설치 상태를 다시 확인하세요.'}
+    [IO.File]::Delete($standaloneFlag)
+    Write-Host '통합패치 구성 확인. 독립 설치 표시를 정리하고 공용 파일을 유지했습니다.'
+}
 $core=Test-Path -LiteralPath (Join-Path $root 'SAN14Mods/Core/SAN14_ModCore.dll')
 $cleanInstall=(!$core -and !$portable -and $Action -eq 'Install')
 if($Action -eq 'Check'){
+    if($migrate){Write-Host '통합패치와 기존 독립 설치 기록이 함께 있습니다. 게임을 종료하고 Install.cmd를 실행하세요.'}
     if($portable){Write-Host '독립 실행 시험 모드. 관제기록은 수동 복원.'}
 
     if($a -in @($older,$prior,$old030,$old040,$old041,$old042,$old050,$old051,$old052,$old053,$old054,$old060,$old061,$old070,$old080,$old081,$old082,$old083,$old084,$old085,$old086,$old087,$old088,$old089,$old090,$old091,$old092,$old093,$old094,$old095,$old096,$old097,$old098,$old099,$old0910,$old0911,$old0912,$old0913,$old0914,$old0915,$old0916,$old0917,$old0918,$old0919,$old0920,$old0921,$old0922,$old0923,$old0924,$old0925,$old0926,$old0927,$old0928,$old0929,$old0930,$old0931,$old0932,$old0933,$old0934,$old0935,$old0936,$old0937,$old0938,$old0939,$old0940,$old0941,$old0942,$old0943,$old0944,$old0945,$old0946,$old0947,$old0948,$old0949,$old0950,$old0951,$old0952,$old0953,$old0954,$old0955,$old0956,$old0957,$old0958,$old0959,$old0960,$old0961,$old0962,$old0963,$old0964,$old0965,$old0966,$old0967,$old0968,$old0969,$old0970,$old0971,$old0973,$old0974,$old0975,$old0976,$old0977,$old0978,$old0979,$old0980,$old0981,$old0982,$old0983,$old0984,$old0985,$old0986,$old0987)){Write-Host '이전 버전 설치됨. 게임 종료 후 Install.cmd로 갱신해 줘.';return}
@@ -449,18 +513,19 @@ if(!$upgrade -and (($a -ne '-' -and $a -ne $hash) -or ($b -ne '-' -and $b -ne $i
 if($back -and $portable){throw '이전 버전은 R43이 필요해.'}
 if($Action -eq 'Remove') {
     if($a -notin @('-',$hash) -or $b -notin @('-',$id)){throw '다른 버전 또는 변경된 등록 파일이 있어 제거를 중단했어.'}
-    $removeRuntime=$portable -and ([IO.File]::ReadAllText($standaloneFlag) -in @('Court0974','Court0975','Court0976','Court0977','Court0978','Court0979','Court0980','Court0981','Court0982','Court0983','Court0984','Court0985','Court0986','Court0987','Court0988')) -and !(Get-ChildItem -LiteralPath $mods -Filter '*.ini'|Where-Object Name -ne 'CourtView.ini')
+    $removeRuntime=$portable -and $ownedFlag -and !$hasState -and !$hasLoader -and !(Test-OtherRegistration)
     if($removeRuntime){foreach($item in $runtime.Keys){if((Get-CourtHash (Join-Path $root $item)) -ne $runtime[$item]){$removeRuntime=$false}}}
     if($b -eq $id){[IO.File]::Delete($ini)}
     if($a -eq $hash){[IO.File]::Delete($dll)}
-    if(!$portable -and [IO.File]::Exists($lf) -and [IO.File]::ReadAllText($lf) -eq $lh){
-        if((Get-CourtHash $lp) -eq $lh -and !(Get-ChildItem -LiteralPath $mods -Filter '*.ini' | Select-String -SimpleMatch $layout)){[IO.File]::Delete($lp)}
+    if(!$hasFlag -and [IO.File]::Exists($lf) -and [IO.File]::ReadAllText($lf) -eq $lh){
+        if((Get-CourtHash $lp) -eq $lh -and !(Get-ChildItem -LiteralPath $mods -Force -Filter '*.ini' | Select-String -SimpleMatch $layout)){[IO.File]::Delete($lp)}
         [IO.File]::Delete($lf)
     }
     if($removeRuntime){
         foreach($item in $runtime.Keys){[IO.File]::Delete((Join-Path $root $item))}
         [IO.File]::Delete($standaloneFlag)
     }
+    Complete-CourtMigration
     Write-Host '관직 화면 한·위·촉·오 모듈 제거 완료. 관제 기록과 설정은 유지했어.';return
 }
 $expected=@{
@@ -470,11 +535,22 @@ $expected=@{
     # Integrated installations use ModCore and Layout. The optional officer loader is independent.
 }
 if(!$back){$expected['0004\EventPKCE001.s14']='B38C2F63C59A46D8F10080F0F65A24386B190B42340315A9D84FF5529F06D7A8'}
+$repairNotice=$false
+if($hasFlag -and !$ownedFlag){throw '알 수 없는 독립 설치 표시입니다. 기존 파일을 보존했습니다. SAN14Mods/CourtStandalone.flag'}
+if($migrate -and $noticeHash -notin @($noticeR43,$runtime[$notice])){
+    if($noticeHash -eq '-'){throw "통합패치의 $notice 누락. 통합패치에서 공용 구성을 복구하세요."}
+    throw "통합패치의 $notice 버전 미확인. 기존 파일 보존. SHA256 $noticeHash"
+}
 if($cleanInstall -or $portable){
     foreach($item in $runtime.Keys){
        if($cleanInstall){
           if(Test-Path -LiteralPath (Join-Path $root $item)){throw "공용 구성 파일 충돌. 원본 유지 $item"}
-          if((Get-CourtHash (Join-Path "$PSScriptRoot/Runtime" $item)) -ne $runtime[$item]){throw "공용 구성 검증 실패 $item"}
+           Assert-CourtFile (Join-Path "$PSScriptRoot/Runtime" $item) $runtime[$item] '배포본 공용 파일'
+       }elseif($item -eq $notice -and $noticeHash -eq $noticeR43){
+           $expected[$item]=$noticeR43
+       }elseif($item -eq $notice -and $noticeHash -eq '-' -and !$hasState -and !$sharedEvidence){
+           Assert-CourtFile (Join-Path "$PSScriptRoot/Runtime" $notice) $runtime[$notice] '배포본 공용 파일'
+           $repairNotice=$true
        }else{$expected[$item]=$runtime[$item]}
     }
     if($cleanInstall){
@@ -488,7 +564,7 @@ if(!$cleanInstall -and !$back){
     $currentLayout=Get-CourtHash $lp
     if($currentLayout -eq '-'){
         $lsrc=Join-Path "$PSScriptRoot/Runtime" $layout
-        if((Get-CourtHash $lsrc) -ne $lh){throw '배포본 Runtime/SAN14_Layout.dll 누락 또는 손상. 압축을 다시 풀어 주세요.'}
+        Assert-CourtFile $lsrc $lh '배포본 Layout'
         $repair=$true
         [void]$expected.Remove($layout)
     }elseif($currentLayout -eq $layout193){
@@ -499,7 +575,7 @@ if(!$cleanInstall -and !$back){
     }elseif($currentLayout -notin $supportedLayout){throw "SAN14_Layout.dll 버전 불일치. 기존 파일 보존. SHA256 $currentLayout"}
 }
 foreach($k in $expected.Keys){
-    if((Get-CourtHash (Join-Path $root $k)) -ne $expected[$k]){throw "지원 빌드가 달라 중단 - $k"}
+    Assert-CourtFile (Join-Path $root $k) $expected[$k] '게임 폴더 파일'
 }
 foreach($f in $(if(Test-Path -LiteralPath $mods){[IO.Directory]::GetFiles($mods,'*.ini')})){
     if($f -eq $ini){continue}
@@ -508,7 +584,7 @@ foreach($f in $(if(Test-Path -LiteralPath $mods){[IO.Directory]::GetFiles($mods,
 }
 $source=Join-Path $PSScriptRoot $lib
 if($back){$source=Join-Path $PSScriptRoot 'Rollback\SAN14_CourtView.dll'}
-if((Get-CourtHash $source) -ne $hash){throw '패키지 파일 불일치'}
+Assert-CourtFile $source $hash '배포본 관제 DLL'
 function New-CourtFile([string]$dest,[byte[]]$data,[string]$want){
     $tmp=$dest+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
     try{
@@ -519,7 +595,13 @@ function New-CourtFile([string]$dest,[byte[]]$data,[string]$want){
 }
 $createdLayout=$false
 $createdFlag=$false
+$createdNotice=$false
 try {
+if($repairNotice){
+    New-CourtFile (Join-Path $root $notice) ([IO.File]::ReadAllBytes((Join-Path "$PSScriptRoot/Runtime" $notice))) $runtime[$notice]
+    $createdNotice=$true
+    Write-Host '독립 설치에서 누락된 SAN14_Notice.dll을 복원했습니다.'
+}
 if($repair){
     New-CourtFile $lp ([IO.File]::ReadAllBytes($lsrc)) $lh
     $createdLayout=$true
@@ -541,7 +623,7 @@ if(!$back -and ![IO.File]::Exists($troops)){
 if(!$back){Write-Host "병력상한 설정  $troops"}
 [IO.Directory]::CreateDirectory($dataPath)|Out-Null
 if(!$back -and ![IO.File]::Exists($rules)){[IO.File]::Copy((Join-Path $PSScriptRoot 'Rules.ini'),$rules,$false)}
-if($Action -eq 'Install' -and $a -eq $hash -and $b -eq $id){Write-Host '0.9.88 설치 확인';return}
+if($Action -eq 'Install' -and $a -eq $hash -and $b -eq $id){Complete-CourtMigration;Write-Host '0.9.88 설치 확인 (설치기 R1)';return}
 if($upgrade){
     $stage=$dll+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
     $backup=$stage+'.original'
@@ -553,6 +635,7 @@ if($upgrade){
             [IO.File]::Replace($backup,$dll,$stage)
             throw '이전 버전으로 복구'
         }
+        Complete-CourtMigration
         if((Get-CourtHash $backup) -eq $a){[IO.File]::Delete($backup)}
         if($back){Write-Host '한·위·촉·오 관제 0.9.75 복원 완료. 관제 기록은 유지했어.';return}
         Write-Host '한·위·촉·오 관제를 0.9.88으로 교체했어. 기존 등록과 게임 데이터는 유지했어.'
@@ -575,6 +658,7 @@ try {
     }
     if($a -eq '-'){New-CourtFile $dll ([IO.File]::ReadAllBytes($source)) $hash;$added=$true}
     if($b -eq '-'){New-CourtFile $ini $bytes $id}
+    Complete-CourtMigration
 } catch {
     foreach($item in $addedRuntime){[IO.File]::Delete($item)}
     if($added -and (Get-CourtHash $dll) -eq $hash){[IO.File]::Delete($dll)}
@@ -584,6 +668,7 @@ if($cleanInstall -or $portable){Write-Host '독립 시험본 설치 완료. 첫 
 Write-Host '0.9.88 설치 완료. 새 시나리오를 시작하면 첫 전략 화면에서 자동임명해.'
 
 } catch {
+ if($createdNotice -and (Get-CourtHash (Join-Path $root $notice)) -eq $runtime[$notice]){[IO.File]::Delete((Join-Path $root $notice))}
  if($createdFlag -and [IO.File]::Exists($lf) -and [IO.File]::ReadAllText($lf) -eq $lh){[IO.File]::Delete($lf)}
  if($createdLayout -and (Get-CourtHash $lp) -eq $lh){[IO.File]::Delete($lp)}
  throw
